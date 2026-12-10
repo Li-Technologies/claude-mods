@@ -240,3 +240,74 @@ test('the terminal has no Svg and keeps the block bar', async ($, on) => {
 
     await ui.unmount()
 })
+
+test('a Desktop spare moved to the project shows the project folder and branch by the next poll', async ($, on) => {
+    const clock = mock.clock(on)
+    const spare = '/Users/someone/.claude/spares/spare-Z5d74l'
+    let cwd = spare
+
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: cwd }))
+    on('process.run', () => ({
+        value: cwd === spare ? { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } : { exitCode: 0, stdout: 'dev\n', stderr: '' },
+    }))
+    on('session.usage', () => ({ value: USAGE }))
+
+    await $.session.start({ cwd: spare, surface: 'desktop', isInteractive: true })
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+    expect((await ui.find({ type: 'Text', text: /spare-/ }))?.text).toBe('spare-Z5d74l')
+
+    // A new session claims the spare: the directory changes with no turn in between.
+    cwd = '/work/salesforce'
+    await clock.advance(5000)
+    expect((await ui.find({ type: 'Text', text: /salesforce/ }))?.text).toBe('salesforce  ·  dev')
+    expect(await ui.find({ type: 'Text', text: /spare-/ })).toBeUndefined()
+
+    await ui.unmount()
+})
+
+test('a poll asks for the free usage and reads a breakdown only when its figures are needed', async ($, on) => {
+    const clock = mock.clock(on)
+    const asked: string[] = []
+    let tokens: number | undefined = 106500
+    let surfaces: ('desktop' | 'terminal')[] = []
+
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: '/work/app' }))
+    on('session.surfaces', () => ({ value: surfaces }))
+    on('session.measure', () => ({ changed: ['context'] }))
+    on('process.run', () => ({ value: { exitCode: 0, stdout: 'feature/login\n', stderr: '' } }))
+    on('session.usage', (_, e) => {
+        asked.push(e.breakdown ?? 'none')
+
+        return { value: { ...USAGE, context: { ...USAGE.context, tokens } } }
+    })
+
+    await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: true })
+    expect(asked).toEqual(['none', 'summary'])
+
+    asked.length = 0
+    await clock.advance(5000)
+    await clock.advance(5000)
+    expect(asked).toEqual(['none', 'none'])
+
+    // A measurement after a turn reads the compaction window again.
+    asked.length = 0
+    await $.session.measure({ context: USAGE.context, rateLimits: [], changed: ['context'] })
+    expect(asked).toEqual(['none', 'summary'])
+
+    // A compaction drops the API figure: each poll estimates, and with nobody drawing the session no token count is sent.
+    tokens = undefined
+    asked.length = 0
+    await clock.advance(5000)
+    expect(asked).toEqual(['none', 'summary'])
+
+    // Once a surface draws it, the count is sent once for that estimate.
+    surfaces = ['desktop']
+    asked.length = 0
+    await clock.advance(5000)
+    await clock.advance(5000)
+    expect(asked).toEqual(['none', 'summary', 'full', 'none', 'summary'])
+})

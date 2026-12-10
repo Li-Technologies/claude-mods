@@ -20,6 +20,14 @@ let isCompacting = false
 let statusSeq = 0
 let countedFor = -1
 let counted = 0
+// A breakdown estimates the whole context on every call, while the plain usage call is free. So the compaction window it measures
+// against is read once per model window and again after every measurement, and the estimate only while there is no API figure.
+let windowFor = -1
+let compactWindow = 0
+// The directory the folder and branch were read in. Desktop starts a spare session in its own folder (~/.claude/spares/spare-…) and moves
+// it to the project when a new session claims it, after session.start has read the spare's folder, so the poll reads the place again once
+// the directory changes.
+let placeCwd: string | undefined
 
 const format = (tokens: number): string => (tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : `${tokens}`)
 
@@ -142,21 +150,30 @@ const refreshContext = async ($: EngineInterface): Promise<void> => {
     inFlight = true
 
     try {
-        const { context, promptCache } = await $.session.usage({ breakdown: 'summary' })
+        const { context, promptCache } = await $.session.usage()
         const api = context.tokens ?? 0
-        const est = context.breakdown?.totalTokens ?? 0
+        let est = 0
+
+        if (api === 0 || context.window !== windowFor) {
+            const breakdown = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+
+            est = breakdown?.totalTokens ?? 0
+            compactWindow = breakdown?.rawMaxTokens ?? context.window
+            windowFor = context.window
+        }
 
         // Until the first response after a compaction there is no API figure and the local estimate overshoots by ~10%.
-        // The token-count figure matches the Context card, so count it, and again only when the estimate moves.
+        // The token-count figure matches the Context card, so count it, and again only when the estimate moves. It sends a request
+        // per tool and memory file, so a session nobody draws (a Desktop spare waiting to be claimed) keeps the estimate.
         if (api > 0) {
             countedFor = -1
-        } else if (est !== countedFor) {
+        } else if (est !== countedFor && (await $.session.surfaces()).length > 0) {
             counted = (await $.session.usage({ breakdown: 'full' })).context.breakdown?.totalTokens ?? 0
             countedFor = est
         }
 
-        const tokens = api > 0 ? api : counted > 0 ? counted : est
-        const window = context.breakdown?.rawMaxTokens ?? context.window
+        const tokens = api > 0 ? api : countedFor === est && counted > 0 ? counted : est
+        const window = compactWindow
         const percent = window > 0 ? Math.round((tokens / window) * 100) : 0
         const cache = await cacheFigures($, promptCache)
         const shown = await read($, line)
@@ -184,11 +201,20 @@ const refreshContext = async ($: EngineInterface): Promise<void> => {
 
 const refreshPlace = async ($: EngineInterface): Promise<void> => {
     const cwd = await $.session.cwd()
+
+    placeCwd = cwd
+
     const folder = cwd.split('/').filter(Boolean).pop() ?? cwd
     const git = await $.process.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd })
     const branch = git.exitCode === 0 ? git.stdout.trim() : ''
 
     await update($, line, previous => ({ ...(previous ?? EMPTY), folder, branch }))
+}
+
+const followPlace = async ($: EngineInterface): Promise<void> => {
+    if ((await $.session.cwd()) !== placeCwd) {
+        await refreshPlace($)
+    }
 }
 
 // The outcome is drawn in the band, not as a toast: a plugin shows one toast at a time, so a second one sent right after the first never appears.
@@ -244,6 +270,7 @@ export const register: Register = on => {
         // A compaction fires neither session.measure nor turn.complete, and under a managed install session.compact and session.append
         // never reach this plugin, so re-read the usage on a timer.
         $.clock.every(POLL_MS, () => {
+            void followPlace($)
             void refreshContext($)
         })
 
@@ -251,6 +278,8 @@ export const register: Register = on => {
     })
 
     on('session.measure', async ($, e, next) => {
+        // /autocompact or a settings change may have moved the compaction window, which the model's window does not show.
+        windowFor = -1
         await refreshContext($)
 
         return next(e)

@@ -1,6 +1,6 @@
 {
   "name": "context-line",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": { "name": "Michał Lisowski", "email": "michal.lisowski@litechnologies.eu" },
   "license": "PolyForm-Internal-Use-1.0.0",
   "description": "Always-visible context usage above the prompt: a bar and percent, a prompt-cache countdown, and exact figures with a Compact button on hover",
