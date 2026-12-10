@@ -135,6 +135,89 @@ test('a press while a turn runs does not compact and says to wait', async ($, on
     await ui.unmount()
 })
 
+test('the cache ring empties by the minute, turns amber near the end and red once cold, behind its own hover', async ($, on) => {
+    const clock = mock.clock(on)
+    const start = clock.now()
+    let promptCache: { isWarm: boolean; expiresAt?: number; ttl: '5m' | '1h'; recacheTokens?: number } | undefined = undefined
+
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: '/work/app' }))
+    on('process.run', () => ({ value: { exitCode: 0, stdout: 'feature/login\n', stderr: '' } }))
+    on('session.usage', () => ({ value: promptCache === undefined ? USAGE : { ...USAGE, promptCache } }))
+
+    await $.session.start({ cwd: '/work/app', surface: 'desktop', isInteractive: true })
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    const cacheBox = async (): Promise<string> => JSON.stringify((await ui.find({ key: 'cache' })) ?? null)
+
+    // Before the first response there is no cache to show.
+    expect(await ui.find({ key: 'cache' })).toBeUndefined()
+
+    promptCache = { isWarm: true, expiresAt: start + 42 * 60000 + 30000, ttl: '1h' }
+    await clock.advance(5000)
+
+    let drawn = await cacheBox()
+
+    expect(drawn).toContain('Prompt cache 43 min left')
+    expect(drawn).toContain('#3b82f6')
+    expect(drawn).toContain('stroke-dasharray')
+    expect(drawn).toMatch(/Cache {2}43m left {2}· {2}until \d\d:\d\d/)
+    expect(drawn).toContain('"hover":{"display":"flex"}')
+
+    // Each hover reveals its own details: the time over the ring, the figures and the button over the bar.
+    const context = JSON.stringify(await ui.find({ key: 'context' }))
+
+    expect(context).toContain('Context  106.5k / 500.0k')
+    expect(context).not.toContain('Cache')
+    expect(drawn).not.toContain('Compact')
+
+    await clock.advance(60000)
+    expect(await cacheBox()).toContain('Prompt cache 42 min left')
+
+    promptCache = { isWarm: true, expiresAt: clock.now() + 5 * 60000, ttl: '1h' }
+    await clock.advance(5000)
+    drawn = await cacheBox()
+    expect(drawn).toContain('Cache  5m left')
+    expect(drawn).toContain('#f59e0b')
+    expect(drawn).toContain('"color":"yellow"')
+
+    promptCache = { isWarm: false, expiresAt: clock.now() - 1000, ttl: '1h', recacheTokens: 98000 }
+    await clock.advance(5000)
+    drawn = await cacheBox()
+    expect(drawn).toContain('Prompt cache cold')
+    expect(drawn).toContain('Cache cold  ·  next message re-caches 98.0k')
+    expect(drawn).toContain('#ef4444')
+    expect(drawn).not.toContain('stroke-dasharray')
+
+    await ui.unmount()
+})
+
+test('on a terminal the cache is a coloured glyph with its time drawn beside it', async ($, on) => {
+    const clock = mock.clock(on)
+    let expiresAt = clock.now() + 4 * 60000
+
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: '/work/app' }))
+    on('process.run', () => ({ value: { exitCode: 0, stdout: 'feature/login\n', stderr: '' } }))
+    on('session.usage', () => ({ value: { ...USAGE, promptCache: { isWarm: true, expiresAt, ttl: '5m' } } }))
+
+    await $.session.start({ cwd: '/work/app', surface: 'terminal', isInteractive: true })
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+    expect((await ui.find({ type: 'Text', text: /^[●◕◑◔○]$/ }))?.text).toBe('◕')
+    expect((await ui.find({ type: 'Text', text: /^Cache / }))?.text).toMatch(/^Cache {2}4m left/)
+    expect(JSON.stringify(await ui.find({ key: 'cache' }))).toContain('"color":"blue"')
+
+    // A five-minute cache turns amber only in its last minute.
+    expiresAt = clock.now() + 40000
+    await clock.advance(5000)
+    expect((await ui.find({ type: 'Text', text: /^[●◕◑◔○]$/ }))?.text).toBe('◔')
+    expect(JSON.stringify(await ui.find({ key: 'cache' }))).toContain('"color":"yellow"')
+
+    await ui.unmount()
+})
+
 test('the terminal has no Svg and keeps the block bar', async ($, on) => {
     mock.clock(on)
 

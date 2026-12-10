@@ -6,9 +6,9 @@ Small mods for [Claude Code](https://claude.com/claude-code), published as the `
 | --- | --- |
 | **spinner-quips** | Replaces the spinner's generic "Working" with a short funny phrase that fits what Claude is doing: reading, implementing, debugging, designing, writing or planning. |
 | **hamster-saga** | Now and then a spinner tells the next episode of a hamster's long and eventful saga. |
-| **context-line** | A band above the prompt with the folder, the branch and a bar showing how much of the context window is used; hover it for exact figures and a Compact button. |
+| **context-line** | A band above the prompt with the folder, the branch and a bar showing how much of the context window is used, and a ring that empties as the prompt cache ages; hover the ring for its time left, the bar for exact figures and a Compact button. |
 
-They are function-hook plugins: they run inside Claude Code itself, in the terminal and in the desktop app's Code tab. Built and tested on Claude Code 2.1.286 to 2.1.292 (context-line on 2.1.299).
+They are function-hook plugins: they run inside Claude Code itself, in the terminal and in the desktop app's Code tab. Built and tested on Claude Code 2.1.286 to 2.1.292 (context-line on 2.1.299 and 2.1.335).
 
 ## Install
 
@@ -86,10 +86,11 @@ A hamster joins the team. What happens next is told one spinner at a time, an ep
 ## context-line
 
 - A band above the prompt: the folder and the branch on the left, a bar and the percent of the context window used on the right. The bar is blue, amber from 70% and red from 90%.
+- Left of the bar, a ring empties as the prompt cache ages: blue, amber in the last tenth of its lifetime, red once it has expired. A cold cache means your next message writes the whole context to the cache again at full price, so that is the cheapest moment to `/compact` a long session, before you send it. Hover the ring for the minutes left and the time it expires, or, once cold, how much the next message caches again.
 - Hover the bar or the percent to see the exact figures (for example `Context  106.5k / 500.0k`) and a **Compact** button. One press runs `/compact` and the band shows the outcome; while a turn is running it asks you to wait.
 - The figure is the one the desktop app's Context card shows, and it keeps up after a `/compact` too.
-- A terminal has no pointer, so there the figures and the button stay visible and the bar is drawn in block characters.
-- Tested on Claude Code 2.1.299 and in the desktop app's Code tab.
+- A terminal has no pointer, so there the figures, the cache time and the button stay visible, the bar is drawn in block characters and the ring as `●◕◑◔○`.
+- Tested on Claude Code 2.1.299 and 2.1.335, and in the desktop app's Code tab.
 
 ## Versioning
 

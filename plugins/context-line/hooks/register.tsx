@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Engine, Register } from 'claude-code'
+import type { EngineInterface, Register, SessionPromptCache } from 'claude-code'
 
 import type { Line } from '../types'
 
@@ -45,7 +45,96 @@ const barSvg = (percent: number, tokens: number, window: number): string => {
     )
 }
 
-const refreshContext = async ($: Engine): Promise<void> => {
+type CacheFigures = {
+    cacheMinutes: number | null
+    cacheTtlMinutes: number
+    cacheExpiresAt: number | null
+    cacheRecacheTokens: number | null
+}
+
+type CacheView = { fraction: number; level: 'ok' | 'low' | 'cold'; alt: string; detail: string }
+
+const RING_SIZE = 14
+const RING_STROKE = 2.5
+// The bar's own blue, amber and red, so the ring and the bar read as one set.
+const RING_COLORS = { ok: '#3b82f6', low: '#f59e0b', cold: '#ef4444' } as const
+const TEXT_COLORS = { ok: 'blue', low: 'yellow', cold: 'red' } as const
+
+// Minutes are rounded up, so the ring only turns cold once the cache really is.
+const cacheFigures = async ($: EngineInterface, cache: SessionPromptCache | undefined): Promise<CacheFigures> => {
+    const cacheTtlMinutes = cache?.ttl === '5m' ? 5 : 60
+
+    if (cache === undefined) {
+        return { cacheMinutes: null, cacheTtlMinutes, cacheExpiresAt: null, cacheRecacheTokens: null }
+    }
+
+    const left = cache.isWarm && cache.expiresAt !== undefined ? cache.expiresAt - (await $.clock.now()) : 0
+
+    return {
+        cacheMinutes: left > 0 ? Math.ceil(left / 60000) : 0,
+        cacheTtlMinutes,
+        cacheExpiresAt: cache.expiresAt ?? null,
+        cacheRecacheTokens: cache.recacheTokens ?? null,
+    }
+}
+
+const clockTime = (ms: number): string => {
+    const at = new Date(ms)
+
+    return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+}
+
+// The ring empties as the cache ages: amber in the last tenth of its lifetime (a minute at least), red once cold, when the next
+// message writes the whole context to the cache again.
+const cacheView = (current: Line): CacheView | null => {
+    const minutes = current.cacheMinutes
+
+    if (minutes === null || minutes === undefined) {
+        return null
+    }
+
+    if (minutes === 0) {
+        const recache = format(current.cacheRecacheTokens ?? current.tokens)
+
+        return { fraction: 0, level: 'cold', alt: 'Prompt cache cold', detail: `Cache cold  ·  next message re-caches ${recache}` }
+    }
+
+    const ttl = current.cacheTtlMinutes ?? 60
+    const until = current.cacheExpiresAt === null || current.cacheExpiresAt === undefined ? '' : `  ·  until ${clockTime(current.cacheExpiresAt)}`
+
+    return {
+        fraction: Math.min(1, minutes / ttl),
+        level: minutes <= Math.max(1, ttl / 10) ? 'low' : 'ok',
+        alt: `Prompt cache ${minutes} min left`,
+        detail: `Cache  ${minutes}m left${until}`,
+    }
+}
+
+// A track like the bar's, the arc what is left of the lifetime from twelve o'clock; a cold cache is a red ring with no arc.
+const ringSvg = (view: CacheView): string => {
+    const centre = RING_SIZE / 2
+    const radius = (RING_SIZE - RING_STROKE) / 2
+    const length = 2 * Math.PI * radius
+    const circle = `cx="${centre}" cy="${centre}" r="${radius}" fill="none" stroke-width="${RING_STROKE}"`
+    const track = view.level === 'cold' ? `stroke="${RING_COLORS.cold}"` : 'stroke="#808080" stroke-opacity="0.3"'
+    const arc =
+        view.level === 'cold' || view.fraction <= 0
+            ? ''
+            : `<circle ${circle} stroke="${RING_COLORS[view.level]}" stroke-linecap="round" ` +
+              `stroke-dasharray="${(view.fraction * length).toFixed(2)} ${length.toFixed(2)}" transform="rotate(-90 ${centre} ${centre})"/>`
+
+    return (
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${RING_SIZE}" height="${RING_SIZE}" viewBox="0 0 ${RING_SIZE} ${RING_SIZE}">` +
+        `<circle ${circle} ${track}/>` +
+        arc +
+        '</svg>'
+    )
+}
+
+const ringGlyph = (view: CacheView): string =>
+    view.level === 'cold' ? '○' : view.fraction > 0.875 ? '●' : view.fraction > 0.625 ? '◕' : view.fraction > 0.375 ? '◑' : view.fraction > 0.125 ? '◔' : '○'
+
+const refreshContext = async ($: EngineInterface): Promise<void> => {
     if (inFlight) {
         return
     }
@@ -53,7 +142,7 @@ const refreshContext = async ($: Engine): Promise<void> => {
     inFlight = true
 
     try {
-        const { context } = await $.session.usage({ breakdown: 'summary' })
+        const { context, promptCache } = await $.session.usage({ breakdown: 'summary' })
         const api = context.tokens ?? 0
         const est = context.breakdown?.totalTokens ?? 0
 
@@ -69,20 +158,31 @@ const refreshContext = async ($: Engine): Promise<void> => {
         const tokens = api > 0 ? api : counted > 0 ? counted : est
         const window = context.breakdown?.rawMaxTokens ?? context.window
         const percent = window > 0 ? Math.round((tokens / window) * 100) : 0
+        const cache = await cacheFigures($, promptCache)
         const shown = await read($, line)
 
         // Every write redraws the band and Desktop drops the hover on a redraw, so a poll that found nothing new must not write.
-        if (shown !== null && shown.tokens === tokens && shown.window === window && shown.percent === percent) {
+        // The ring counts whole minutes, so between turns the countdown writes once a minute at most.
+        if (
+            shown !== null &&
+            shown.tokens === tokens &&
+            shown.window === window &&
+            shown.percent === percent &&
+            shown.cacheMinutes === cache.cacheMinutes &&
+            shown.cacheTtlMinutes === cache.cacheTtlMinutes &&
+            shown.cacheExpiresAt === cache.cacheExpiresAt &&
+            shown.cacheRecacheTokens === cache.cacheRecacheTokens
+        ) {
             return
         }
 
-        await update($, line, previous => ({ ...(previous ?? EMPTY), tokens, window, percent }))
+        await update($, line, previous => ({ ...(previous ?? EMPTY), tokens, window, percent, ...cache }))
     } finally {
         inFlight = false
     }
 }
 
-const refreshPlace = async ($: Engine): Promise<void> => {
+const refreshPlace = async ($: EngineInterface): Promise<void> => {
     const cwd = await $.session.cwd()
     const folder = cwd.split('/').filter(Boolean).pop() ?? cwd
     const git = await $.process.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd })
@@ -93,7 +193,7 @@ const refreshPlace = async ($: Engine): Promise<void> => {
 
 // The outcome is drawn in the band, not as a toast: a plugin shows one toast at a time, so a second one sent right after the first never appears.
 // A newer status wins over the timer of an older one.
-const setStatus = async ($: Engine, status: string, failed: boolean, clearAfterMs?: number): Promise<void> => {
+const setStatus = async ($: EngineInterface, status: string, failed: boolean, clearAfterMs?: number): Promise<void> => {
     statusSeq += 1
 
     const seq = statusSeq
@@ -109,7 +209,7 @@ const setStatus = async ($: Engine, status: string, failed: boolean, clearAfterM
     }
 }
 
-const pressCompact = async ($: Engine, isWorking: boolean): Promise<void> => {
+const pressCompact = async ($: EngineInterface, isWorking: boolean): Promise<void> => {
     if (isCompacting) {
         return
     }
@@ -176,9 +276,11 @@ export const register: Register = on => {
         const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
         const color = current.percent >= 90 ? 'red' : current.percent >= 70 ? 'yellow' : undefined
         const place = [current.folder, current.branch].filter(Boolean).join('  ·  ')
-        // The details and the Compact button appear while the pointer is over the keyed Box. A terminal has no pointer, so it keeps them drawn.
+        // Each keyed Box reveals its own details while the pointer is over it: the cache's time over the ring, the context's figures
+        // and the Compact button over the bar. A terminal has no pointer, so it keeps them drawn.
         const reveal = e.surface === 'terminal' ? {} : ({ display: 'none', hover: { display: 'flex' } } as const)
         const { filled, empty } = bar(current.percent)
+        const cache = cacheView(current)
 
         return (
             <Box width="100%">
@@ -190,6 +292,20 @@ export const register: Register = on => {
                         </Text>
                     )}
                 </Box>
+                {cache === null ? null : (
+                    <Box key="cache" gap={2} alignItems="center" marginRight={2}>
+                        <Box {...reveal}>
+                            <Text color={cache.level === 'ok' ? undefined : TEXT_COLORS[cache.level]} dimColor={cache.level === 'ok'}>
+                                {cache.detail}
+                            </Text>
+                        </Box>
+                        {Svg === undefined ? (
+                            <Text color={TEXT_COLORS[cache.level]}>{ringGlyph(cache)}</Text>
+                        ) : (
+                            <Svg source={ringSvg(cache)} alt={cache.alt} width={RING_SIZE} height={RING_SIZE} />
+                        )}
+                    </Box>
+                )}
                 <Box key="context" gap={2} alignItems="center">
                     <Box gap={2} alignItems="center" {...reveal}>
                         <Text color={color} dimColor={color === undefined}>
